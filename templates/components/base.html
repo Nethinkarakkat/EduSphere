@@ -90,15 +90,13 @@
     <div class="sb-footer">
       {% if session.get("role") %}
       <div class="sb-user">
-        <div class="sb-avatar" style="width:48px;height:48px;min-width:48px;min-height:48px;">
+        <div class="sb-avatar">
           {% set avatar = get_avatar({'name': session.get('name', 'User'), 'profile_picture': session.get('profile_pic')}) %}
           {% set initial = session.get("name","U")[0]|upper %}
           {% if avatar %}
-            <img src="{{ avatar }}" alt="Profile" style="width:48px;height:48px;object-fit:cover;object-position:center;border-radius:50%;" data-initial="{{ initial }}" onerror="this.style.display='none'; this.parentElement.style.background='var(--primary-light)'; this.parentElement.innerHTML=this.dataset.initial;">
+            <img src="{{ avatar }}" alt="Profile" data-initial="{{ initial }}" onerror="this.style.display='none'; this.parentElement.style.background='var(--primary-light)'; this.parentElement.innerHTML=this.dataset.initial;">
           {% else %}
-            <div style="width:48px;height:48px;background:var(--primary-light);border-radius:50%;display:flex;align-items:center;justify-content:center;font-weight:600;font-size:19px;color:var(--primary);">
-              {{ initial }}
-            </div>
+            <div class="sb-avatar-fallback">{{ initial }}</div>
           {% endif %}
         </div>
         <div><div class="sb-uname">{{ session.get("name","User") }}</div><div class="sb-urole">{{ session.get("role") }}</div></div>
