@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="csrf-token" content="{{ csrf_token() }}">
   <title>EduSphere — Login</title>
   <!-- CRITICAL: Load ThemeManager BEFORE CSS to prevent theme flash -->
   <script src="{{ url_for('static', filename='js/theme-manager.js') }}"></script>
@@ -119,6 +120,7 @@
       {% endif %}
 
       <form method="POST" action="/login" id="loginForm">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <div class="form-group">
           <label class="form-label">Login as</label>
           <select name="role" class="form-control" required>

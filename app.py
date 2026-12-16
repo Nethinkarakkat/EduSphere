@@ -1,4 +1,4 @@
-from flask import Flask, render_template, request, redirect, session, flash, make_response, jsonify, url_for
+from flask import Flask, render_template, request, redirect, session, flash, make_response, jsonify, url_for, g
 import sqlite3, os, csv, io, random, string
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
@@ -30,10 +30,8 @@ logger = logging.getLogger(__name__)
 
 print("[STARTUP] Loading environment variables...")
 DATABASE_URL = os.environ.get("DATABASE_URL")
-print(f"[STARTUP] DATABASE_URL value: {DATABASE_URL}")
 if DATABASE_URL:
-    print(f"[STARTUP] DATABASE_URL detected (PostgreSQL mode enabled)")
-    print(f"[STARTUP] DATABASE_URL prefix: {DATABASE_URL[:40]}..." if len(DATABASE_URL) > 40 else f"[STARTUP] DATABASE_URL: {DATABASE_URL}")
+    print("[STARTUP] DATABASE_URL detected (PostgreSQL mode enabled)")
 else:
     print("[STARTUP] DATABASE_URL not detected (SQLite mode enabled)")
 
@@ -61,13 +59,89 @@ try:
     else:
         print("[STARTUP] WARNING: Supabase Storage connection verification failed")
 except Exception as e:
-    print(f"[STARTUP] ERROR: Supabase Storage verification raised exception: {e}")
-    import traceback
-    traceback.print_exc()
+    print(f"[STARTUP] ERROR: Supabase Storage verification raised exception: {type(e).__name__}")
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("SECRET_KEY", "dev-fallback-key")
+# Production detection: explicit FLASK_ENV=production or running on Render
+# (Render always sets RENDER=true). In production SECRET_KEY must come
+# from the environment - no insecure fallback is permitted.
+IS_PRODUCTION = (
+    os.environ.get("FLASK_ENV", "").strip().lower() == "production"
+    or bool(os.environ.get("RENDER"))
+)
+if IS_PRODUCTION:
+    _secret_key = os.environ.get("SECRET_KEY")
+    if not _secret_key:
+        raise RuntimeError(
+            "SECRET_KEY environment variable is required in production. "
+            "Set it in the hosting provider's environment settings."
+        )
+    app.secret_key = _secret_key
+else:
+    # Fixed development fallback - stable across restarts, never used in prod
+    app.secret_key = os.environ.get("SECRET_KEY") or "dev-fallback-key"
+
+# CSRF protection for all state-changing requests (POST/PUT/PATCH/DELETE).
+# Tokens are rendered into forms via {{ csrf_token() }} and sent by
+# fetch/AJAX calls via the X-CSRFToken header (see theme-manager.js).
+from flask_wtf.csrf import CSRFProtect
+csrf = CSRFProtect(app)
+
+# Rate limiting for authentication endpoints (brute-force protection).
+# Set RATELIMIT_STORAGE_URI (e.g. redis://...) in production for a shared
+# backend across multiple workers; defaults to in-memory storage.
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
+_limiter_kwargs = {"key_func": get_remote_address, "app": app, "default_limits": []}
+if os.environ.get("RATELIMIT_STORAGE_URI"):
+    _limiter_kwargs["storage_uri"] = os.environ["RATELIMIT_STORAGE_URI"]
+limiter = Limiter(**_limiter_kwargs)
+
+
+def _login_rate_key():
+    # Throttle per account+IP so credential stuffing is limited per target
+    # without blocking other users behind the same NAT/IP.
+    return "login:{}:{}:{}".format(
+        request.remote_addr,
+        (request.form.get("email") or "").strip().lower(),
+        (request.form.get("role") or "").strip().lower(),
+    )
+
+
+def _signup_rate_key():
+    return "signup:{}:{}".format(
+        request.remote_addr,
+        (request.form.get("email") or "").strip().lower(),
+    )
+
+
+@app.errorhandler(429)
+def _ratelimit_handler(e):
+    flash("Too many attempts. Please wait a moment and try again.", "danger")
+    return redirect(request.referrer or "/")
+
+
+def validate_new_password(password):
+    """Consistent password policy for all newly set passwords.
+    Returns an error message string, or None if the password is acceptable.
+    Existing password hashes are never re-validated."""
+    if not password or len(password) < 12:
+        return "Password must be at least 12 characters long."
+    if len(password) > 128:
+        return "Password is too long (maximum 128 characters)."
+    return None
 app.permanent_session_lifetime = __import__("datetime").timedelta(minutes=30)
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SECURE=IS_PRODUCTION,
+    SESSION_COOKIE_SAMESITE="Lax",
+)
+
+# Trust exactly one upstream proxy hop (Render/Cloudflare load balancer) so
+# request.remote_addr reflects the real client IP for rate limiting and
+# logging. x_for=1 ignores any additional/spoofed X-Forwarded-For entries.
+from werkzeug.middleware.proxy_fix import ProxyFix
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1)
 
 # ── Security Headers for Authenticated Routes ─────────────────────────────
 # Prevent browser caching for authenticated pages to protect against
@@ -197,7 +271,7 @@ def get_avatar(user):
                 return url_for('static', filename=profile_pic)
     
     # Return default avatar using UI Avatars service (initials-based)
-    name = user.get("name", "User")
+    name = user["name"] if "name" in user.keys() else "User"
     if isinstance(name, str) and name:
         # Generate initials-based avatar
         initials = "".join([n[0].upper() for n in name.split() if n][:2])
@@ -260,21 +334,45 @@ def enforce_session_timeout():
 # Database configuration (already loaded above)
 # DATABASE_URL is already set from environment variables
 
+# PostgreSQL connection pool (Phase 2B). One PgConnectionPool per process
+# (per Gunicorn worker). Sizing is env-configurable; see PHASE2B report.
+import db_pool
+import atexit
+DB_POOL_MIN = int(os.environ.get("DB_POOL_MIN", "1"))
+DB_POOL_MAX = int(os.environ.get("DB_POOL_MAX", "5"))
+DB_POOL_TIMEOUT = int(os.environ.get("DB_POOL_TIMEOUT", "10"))
+_PG_POOL = None
+
+def _get_pg_pool():
+    global _PG_POOL
+    if _PG_POOL is None:
+        _PG_POOL = db_pool.PgConnectionPool(
+            DATABASE_URL,
+            minconn=DB_POOL_MIN,
+            maxconn=DB_POOL_MAX,
+            connect_timeout=10,
+            acquire_timeout=DB_POOL_TIMEOUT,
+        )
+    return _PG_POOL
+
+atexit.register(lambda: _PG_POOL.close_all() if _PG_POOL else None)
+
+
 class DatabaseConnection:
     """Unified database connection wrapper for PostgreSQL and SQLite."""
     
     def __init__(self):
         self.is_postgres = DATABASE_URL is not None
         self.conn = None
+        self._pool_managed = False
         self._connect()
     
     def _connect(self):
         """Establish database connection based on environment."""
         try:
             if self.is_postgres:
-                print("[STARTUP] Connecting to PostgreSQL...")
-                self.conn = psycopg2.connect(DATABASE_URL, cursor_factory=RealDictCursor, connect_timeout=10)
-                print("[STARTUP] PostgreSQL connection established successfully")
+                self._pool_managed = True
+                self.conn = _get_pg_pool().acquire()
             else:
                 print("[STARTUP] Connecting to SQLite...")
                 db_path = get_db_path()
@@ -286,8 +384,6 @@ class DatabaseConnection:
         except Exception as e:
             print(f"[STARTUP ERROR] Database connection failed: {e}")
             print(f"[STARTUP ERROR] Full exception: {type(e).__name__}: {e}")
-            import traceback
-            traceback.print_exc()
             raise
     
     def execute(self, query, params=None):
@@ -340,9 +436,14 @@ class DatabaseConnection:
         self.conn.rollback()
     
     def close(self):
-        """Close the connection."""
+        """Close/return the connection. Pooled Postgres connections are
+        rolled back and returned to the pool; SQLite is closed directly."""
         if self.conn:
-            self.conn.close()
+            if self._pool_managed:
+                _get_pg_pool().release(self.conn)
+            else:
+                self.conn.close()
+            self.conn = None
     
     def __enter__(self):
         """Context manager entry."""
@@ -355,6 +456,23 @@ class DatabaseConnection:
         else:
             self.rollback()
         self.close()
+
+def _default_admin_password():
+    """Password for the initial-admin bootstrap only.
+    Production requires DEFAULT_ADMIN_PASSWORD env var; local dev keeps
+    the 'admin' convenience fallback. Never overwrites existing admins -
+    callers only invoke this when creating the first admin account."""
+    pw = os.environ.get("DEFAULT_ADMIN_PASSWORD")
+    if pw:
+        return pw
+    if IS_PRODUCTION:
+        raise RuntimeError(
+            "DEFAULT_ADMIN_PASSWORD environment variable is required to create "
+            "the initial admin account in production. Set it before deploying "
+            "to a fresh database."
+        )
+    return "admin"
+
 
 def get_db_path():
     """Get the database path and ensure the instance directory exists."""
@@ -392,12 +510,47 @@ def check_profile_complete():
     role = session.get("role")
     if role not in ("student", "faculty"):
         return None
-    conn = get_db()
-    user = conn.execute("SELECT profile_completed FROM users WHERE id=%s", (session["user_id"],)).fetchone()
-    conn.close()
+    user = _current_user_row()
     if user and not user["profile_completed"]:
         return redirect("/complete_profile")
     return None
+
+def _current_user_row():
+    """Fetch the session user's auth/profile columns ONCE per request.
+    Cached on flask.g (request-scoped only - never across requests), so
+    _validate_session_user and check_profile_complete share one query.
+    DB errors propagate to the caller."""
+    cached = getattr(g, "_es_user_row", "__unset__")
+    if cached != "__unset__":
+        return cached
+    conn = get_db()
+    try:
+        u = conn.execute("SELECT role, approved, profile_completed FROM users WHERE id=%s", (session["user_id"],)).fetchone()
+    finally:
+        conn.close()
+    g._es_user_row = u
+    return u
+
+
+@app.before_request
+def _validate_session_user():
+    """Immediate session revocation: if the user was deleted, un-approved,
+    or had their role changed, the next request clears the session instead
+    of waiting for cookie expiry. DB-backed so it works across workers.
+    Uses the request-scoped _current_user_row() cache (fresh every request)."""
+    if request.endpoint == "static" or "user_id" not in session:
+        return None
+    try:
+        u = _current_user_row()
+    except Exception:
+        # DB unavailable: fail safe - do NOT clear the session; the route
+        # itself will surface the DB error as usual.
+        return None
+    if not u or u["role"] != session.get("role") or u["approved"] == 0:
+        session.clear()
+        return redirect("/")
+    return None
+
 
 def is_pass(score, total, pass_pct):
     if not total: return False
@@ -785,7 +938,7 @@ def init_postgres_db():
             # Create default admin account using environment variables or fallback
             print("[STARTUP] Creating default admin account...")
             default_admin_email = os.environ.get("DEFAULT_ADMIN_EMAIL", "admin@mail.com")
-            default_admin_password = os.environ.get("DEFAULT_ADMIN_PASSWORD", "admin")
+            default_admin_password = _default_admin_password()
             admin_password = generate_password_hash(default_admin_password)
             print(f"[STARTUP] Admin email: {default_admin_email}")
             cursor.execute(
@@ -801,8 +954,6 @@ def init_postgres_db():
     except Exception as e:
         print(f"[STARTUP ERROR] init_postgres_db() failed: {e}")
         print(f"[STARTUP ERROR] Full exception: {type(e).__name__}: {e}")
-        import traceback
-        traceback.print_exc()
         raise
     finally:
         if 'conn' in locals():
@@ -976,7 +1127,7 @@ def init_sqlite_db():
         
         # Create default admin account using environment variables or fallback
         default_admin_email = os.environ.get("DEFAULT_ADMIN_EMAIL", "admin@mail.com")
-        default_admin_password = os.environ.get("DEFAULT_ADMIN_PASSWORD", "admin")
+        default_admin_password = _default_admin_password()
         admin_password = generate_password_hash(default_admin_password)
         c.execute(
             "INSERT INTO users(name, email, password, role, approved, profile_completed) VALUES(?,?,?,?,?,?)",
@@ -1106,7 +1257,7 @@ def init_sqlite_db():
     c.execute("SELECT id FROM users WHERE role='admin' LIMIT 1")
     if not c.fetchone():
         default_admin_email = os.environ.get("DEFAULT_ADMIN_EMAIL", "admin@mail.com")
-        default_admin_password = os.environ.get("DEFAULT_ADMIN_PASSWORD", "admin")
+        default_admin_password = _default_admin_password()
         pw = generate_password_hash(default_admin_password)
         c.execute("INSERT OR IGNORE INTO users(name,email,password,role,approved) VALUES(?,?,?,?,?)", ("Admin",default_admin_email,pw,"admin",1))
     conn.commit()
@@ -1374,6 +1525,8 @@ conn.close()
 def home(): return render_template("auth/login.html")
 
 @app.route("/login", methods=["POST"])
+@limiter.limit("5 per minute", key_func=_login_rate_key)
+@limiter.limit("300 per minute")
 def login():
     print(f"[LOGIN] Login attempt received")
     email = request.form["email"]; password = request.form["password"]; role = request.form["role"]
@@ -1386,16 +1539,17 @@ def login():
     print(f"[LOGIN] User query completed, user found: {user is not None}")
     if not user:
         conn.close()
-        return render_template("auth/login.html", error="Invalid email or role")
+        return render_template("auth/login.html", error="Invalid email, role, or password")
     print(f"[LOGIN] Checking password...")
     if not check_password_hash(user["password"], password):
         conn.close()
-        return render_template("auth/login.html", error="Incorrect password")
+        return render_template("auth/login.html", error="Invalid email, role, or password")
     print(f"[LOGIN] Password verified")
     if user["approved"] == 0:
         conn.close()
         return render_template("auth/login.html", error="Account pending admin approval")
     print(f"[LOGIN] Setting session variables...")
+    session.clear()  # regenerate session on login (fixation protection)
     session["user_id"] = user["id"]
     session["role"] = user["role"]
     session["name"] = user["name"]
@@ -1426,6 +1580,8 @@ def login():
     return resp
 
 @app.route("/signup", methods=["GET","POST"])
+@limiter.limit("10 per hour", key_func=_signup_rate_key, exempt_when=lambda: request.method != "POST")
+@limiter.limit("200 per hour", exempt_when=lambda: request.method != "POST")
 def signup():
     if request.method == "POST":
         name=request.form["name"]; email=request.form["email"]
@@ -1433,6 +1589,9 @@ def signup():
         role=request.form["role"]
         if password != confirm_password:
             return render_template("auth/signup.html", error="Passwords do not match.")
+        pw_error = validate_new_password(password)
+        if pw_error:
+            return render_template("auth/signup.html", error=pw_error)
         password=generate_password_hash(password)
         if role == "admin":
             return render_template("auth/signup.html", error="Admin accounts cannot be created here.")
@@ -1510,7 +1669,7 @@ def faculty_archive():
                            archived_exams=archived_exams)
 
 
-@app.route("/faculty/archive/restore_classroom/<int:cid>")
+@app.route("/faculty/archive/restore_classroom/<int:cid>", methods=["POST"])
 def restore_classroom(cid):
     g = require_role("faculty")
     if g: return g
@@ -1535,7 +1694,7 @@ def restore_classroom(cid):
     return redirect("/faculty/archive")
 
 
-@app.route("/faculty/archive/restore_exam/<int:eid>")
+@app.route("/faculty/archive/restore_exam/<int:eid>", methods=["POST"])
 def restore_exam(eid):
     g = require_role("faculty")
     if g: return g
@@ -1557,7 +1716,7 @@ def restore_exam(eid):
     return redirect("/faculty/archive")
 
 
-@app.route("/faculty/archive/delete_classroom/<int:cid>")
+@app.route("/faculty/archive/delete_classroom/<int:cid>", methods=["POST"])
 def permanently_delete_classroom(cid):
     g = require_role("faculty")
     if g: return g
@@ -1590,7 +1749,7 @@ def permanently_delete_classroom(cid):
     return redirect("/faculty/archive")
 
 
-@app.route("/faculty/archive/delete_exam/<int:eid>")
+@app.route("/faculty/archive/delete_exam/<int:eid>", methods=["POST"])
 def permanently_delete_exam(eid):
     g = require_role("faculty")
     if g: return g
@@ -1683,13 +1842,17 @@ def admin():
     g = require_role("admin"); 
     if g: return g
     conn = get_db()
-    students = conn.execute("SELECT COUNT(*) as count FROM users WHERE role='student'").fetchone()['count']
-    faculty  = conn.execute("SELECT COUNT(*) as count FROM users WHERE role='faculty'").fetchone()['count']
-    active_faculty = conn.execute("SELECT COUNT(*) as count FROM users WHERE role='faculty' AND approved=1").fetchone()['count']
-    pending_faculty = conn.execute("SELECT COUNT(*) as count FROM users WHERE role='faculty' AND approved=0").fetchone()['count']
-    exams    = conn.execute("SELECT COUNT(*) as count FROM exams").fetchone()['count']
-    total_classrooms = conn.execute("SELECT COUNT(*) as count FROM classrooms").fetchone()['count']
-    active_exams = conn.execute("SELECT COUNT(*) as count FROM exams WHERE published=1 AND launched=1").fetchone()['count']
+    # Consolidated counts: one GROUP BY for user roles, one scalar query for
+    # exam/classroom totals - identical values, fewer round trips.
+    _role_counts = conn.execute("SELECT role, approved, COUNT(*) as c FROM users GROUP BY role, approved").fetchall()
+    students = sum(r['c'] for r in _role_counts if r['role']=='student')
+    faculty  = sum(r['c'] for r in _role_counts if r['role']=='faculty')
+    active_faculty = sum(r['c'] for r in _role_counts if r['role']=='faculty' and r['approved']==1)
+    pending_faculty = sum(r['c'] for r in _role_counts if r['role']=='faculty' and r['approved']==0)
+    _exam_counts = conn.execute("SELECT (SELECT COUNT(*) FROM exams) as exams, (SELECT COUNT(*) FROM exams WHERE published=1 AND launched=1) as active_exams, (SELECT COUNT(*) FROM classrooms) as total_classrooms").fetchone()
+    exams    = _exam_counts['exams']
+    total_classrooms = _exam_counts['total_classrooms']
+    active_exams = _exam_counts['active_exams']
     pending  = conn.execute("SELECT * FROM users WHERE role='faculty' AND approved=0").fetchall()
     
     # Faculty list with stats
@@ -1964,11 +2127,24 @@ def admin_users():
         "status_desc": "approved DESC"
     }
     order_by = sort_map.get(sort, "created_at DESC")
-    query += f" ORDER BY {order_by}"
-    
-    users = conn.execute(query, params).fetchall()
+
+    # Pagination: bounded page size, validated page number, preserves all
+    # existing filters/sorting. Exports are separate routes (unaffected).
+    per_page = 25
+    try:
+        page = int(request.args.get("page", "1"))
+    except (TypeError, ValueError):
+        page = 1
+    page = max(1, page)
+    total = conn.execute(f"SELECT COUNT(*) as c FROM ({query}) _t", params).fetchone()['c']
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = min(page, total_pages)
+    query += f" ORDER BY {order_by} LIMIT %s OFFSET %s"
+    users = conn.execute(query, params + [per_page, (page - 1) * per_page]).fetchall()
     conn.close()
-    return render_template("admin/admin_users.html", users=users, q=q, role_f=role_f, status_f=status_f, sort=sort)
+    return render_template("admin/admin_users.html", users=users, q=q, role_f=role_f,
+                           status_f=status_f, sort=sort, page=page,
+                           total_pages=total_pages, total=total, per_page=per_page)
 
 @app.route("/admin/users/export")
 def admin_users_export_csv():
@@ -2071,7 +2247,7 @@ def admin_users_export_pdf():
         flash("Unable to generate PDF. Please try again.", "danger")
         return redirect("/admin/users")
 
-@app.route("/approve/<id>")
+@app.route("/approve/<id>", methods=["POST"])
 def approve(id):
     g = require_role("admin"); 
     if g: return g
@@ -2087,6 +2263,10 @@ def add_user():
     if g: return g
     if request.method == "POST":
         name=request.form["name"]; email=request.form["email"]
+        pw_error = validate_new_password(request.form["password"])
+        if pw_error:
+            flash(pw_error, "danger")
+            return redirect("/add_user")
         password=generate_password_hash(request.form["password"]); role=request.form["role"]
         conn = get_db()
         try:
@@ -2190,31 +2370,37 @@ def edit_user(id):
         user = dict(user)
     return render_template("admin/edit_user.html", user=user, is_own_profile=is_own_profile)
 
-@app.route("/delete_user/<id>")
+@app.route("/delete_user/<id>", methods=["POST"])
 def delete_user(id):
     g = require_role("admin"); 
     if g: return g
     conn = get_db()
     user = conn.execute("SELECT * FROM users WHERE id=%s", (id,)).fetchone()
-    # Cascade delete associated records
-    conn.execute("DELETE FROM submission_answers WHERE submission_id IN (SELECT id FROM submissions WHERE student_id=%s)", (id,))
-    conn.execute("DELETE FROM submissions WHERE student_id=%s", (id,))
-    conn.execute("DELETE FROM exam_attempts WHERE student_id=%s", (id,))
-    conn.execute("DELETE FROM classroom_members WHERE student_id=%s", (id,))
-    conn.execute("DELETE FROM activity_log WHERE user_id=%s", (id,))
-    # If deleting a faculty, also delete their exams, questions, and classrooms
-    if user["role"] == "faculty":
-        conn.execute("DELETE FROM submission_answers WHERE submission_id IN (SELECT id FROM submissions WHERE exam_id IN (SELECT id FROM exams WHERE faculty_id=%s))", (id,))
-        conn.execute("DELETE FROM submissions WHERE exam_id IN (SELECT id FROM exams WHERE faculty_id=%s)", (id,))
-        conn.execute("DELETE FROM exam_attempts WHERE exam_id IN (SELECT id FROM exams WHERE faculty_id=%s)", (id,))
-        conn.execute("DELETE FROM questions WHERE exam_id IN (SELECT id FROM exams WHERE faculty_id=%s)", (id,))
-        conn.execute("DELETE FROM exam_attempts WHERE exam_id IN (SELECT id FROM exams WHERE faculty_id=%s)", (id,))
-        conn.execute("DELETE FROM classroom_members WHERE classroom_id IN (SELECT id FROM classrooms WHERE faculty_id=%s)", (id,))
-        conn.execute("DELETE FROM classrooms WHERE faculty_id=%s", (id,))
-        conn.execute("DELETE FROM exams WHERE faculty_id=%s", (id,))
-        conn.execute("DELETE FROM question_bank WHERE faculty_id=%s", (id,))
-    conn.execute("DELETE FROM users WHERE id=%s", (id,))
-    conn.commit()
+    try:
+        # Cascade delete associated records - all in one transaction
+        conn.execute("DELETE FROM submission_answers WHERE submission_id IN (SELECT id FROM submissions WHERE student_id=%s)", (id,))
+        conn.execute("DELETE FROM submissions WHERE student_id=%s", (id,))
+        conn.execute("DELETE FROM exam_attempts WHERE student_id=%s", (id,))
+        conn.execute("DELETE FROM classroom_members WHERE student_id=%s", (id,))
+        conn.execute("DELETE FROM activity_log WHERE user_id=%s", (id,))
+        # If deleting a faculty, also delete their exams, questions, and classrooms
+        if user["role"] == "faculty":
+            conn.execute("DELETE FROM submission_answers WHERE submission_id IN (SELECT id FROM submissions WHERE exam_id IN (SELECT id FROM exams WHERE faculty_id=%s))", (id,))
+            conn.execute("DELETE FROM submissions WHERE exam_id IN (SELECT id FROM exams WHERE faculty_id=%s)", (id,))
+            conn.execute("DELETE FROM exam_attempts WHERE exam_id IN (SELECT id FROM exams WHERE faculty_id=%s)", (id,))
+            conn.execute("DELETE FROM questions WHERE exam_id IN (SELECT id FROM exams WHERE faculty_id=%s)", (id,))
+            conn.execute("DELETE FROM exam_attempts WHERE exam_id IN (SELECT id FROM exams WHERE faculty_id=%s)", (id,))
+            conn.execute("DELETE FROM classroom_members WHERE classroom_id IN (SELECT id FROM classrooms WHERE faculty_id=%s)", (id,))
+            conn.execute("DELETE FROM classrooms WHERE faculty_id=%s", (id,))
+            conn.execute("DELETE FROM exams WHERE faculty_id=%s", (id,))
+            conn.execute("DELETE FROM question_bank WHERE faculty_id=%s", (id,))
+        conn.execute("DELETE FROM users WHERE id=%s", (id,))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        conn.close()
+        flash("Failed to delete user. Please try again.", "danger")
+        return redirect("/admin/users")
     conn.close()
     log_activity(session["user_id"], f"Deleted user: {user['name']} ({user['email']})")
     flash("User deleted.", "success")
@@ -2574,7 +2760,7 @@ def classroom_detail(cid):
                            exams=exams, other_classrooms=other_classrooms,
                            unassigned_exams=unassigned_exams)
 
-@app.route("/classrooms/<int:cid>/remove/<int:sid>")
+@app.route("/classrooms/<int:cid>/remove/<int:sid>", methods=["POST"])
 def remove_from_classroom(cid, sid):
     g = require_role("faculty"); 
     if g: return g
@@ -2585,7 +2771,7 @@ def remove_from_classroom(cid, sid):
     flash("Student removed from classroom.", "success")
     return redirect(f"/classrooms/{cid}")
 
-@app.route("/classrooms/<int:cid>/delete")
+@app.route("/classrooms/<int:cid>/delete", methods=["POST"])
 def delete_classroom(cid):
     g = require_role("faculty")
     if g: return g
@@ -2614,6 +2800,11 @@ def assign_exam_to_classroom(cid):
     if g: return g
     exam_id = request.form["exam_id"]
     conn = get_db()
+    room = conn.execute("SELECT id FROM classrooms WHERE id=%s AND faculty_id=%s", (cid, session["user_id"])).fetchone()
+    if not room:
+        conn.close()
+        flash("Classroom not found.", "danger")
+        return redirect("/faculty")
     conn.execute("UPDATE exams SET classroom_id=%s WHERE id=%s AND faculty_id=%s", (cid, exam_id, session["user_id"]))
     conn.commit()
     conn.close()
@@ -2646,24 +2837,33 @@ def copy_exam_to_classroom(cid):
     exam_id    = request.form["exam_id"]
     target_cid = request.form["target_classroom_id"]
     conn = get_db()
+    target_room = conn.execute("SELECT id FROM classrooms WHERE id=%s AND faculty_id=%s", (target_cid, session["user_id"])).fetchone()
+    if not target_room:
+        conn.close()
+        flash("Target classroom not found.", "danger"); return redirect(f"/classrooms/{cid}")
     orig = conn.execute("SELECT * FROM exams WHERE id=%s AND faculty_id=%s", (exam_id, session["user_id"])).fetchone()
     if not orig:
         conn.close()
         flash("Exam not found.", "danger"); return redirect(f"/classrooms/{cid}")
     # Create new draft exam in target classroom — no submissions copied
-    conn.execute("""INSERT INTO exams(title,faculty_id,duration,exam_date,subject,classroom_id,launched,published)
-                    VALUES(%s,%s,%s,%s,%s,%s,0,0)""",
-                 (f"Copy of {orig['title']}", session["user_id"], orig["duration"],
-                  orig["exam_date"], orig["subject"], target_cid))
-    conn.commit()
-    new_id = conn.last_insert_id()
-    # Copy questions only
-    for q in conn.execute("SELECT * FROM questions WHERE exam_id=%s", (exam_id,)).fetchall():
-        conn.execute("""INSERT INTO questions(exam_id,question,option1,option2,option3,option4,correct_answer,difficulty)
-                        VALUES(%s,%s,%s,%s,%s,%s,%s,%s)""",
-                     (new_id, q["question"], q["option1"], q["option2"],
-                      q["option3"], q["option4"], q["correct_answer"], q["difficulty"]))
-    conn.commit()
+    try:
+        conn.execute("""INSERT INTO exams(title,faculty_id,duration,exam_date,subject,classroom_id,launched,published)
+                        VALUES(%s,%s,%s,%s,%s,%s,0,0)""",
+                     (f"Copy of {orig['title']}", session["user_id"], orig["duration"],
+                      orig["exam_date"], orig["subject"], target_cid))
+        new_id = conn.last_insert_id()
+        # Copy questions only
+        for q in conn.execute("SELECT * FROM questions WHERE exam_id=%s", (exam_id,)).fetchall():
+            conn.execute("""INSERT INTO questions(exam_id,question,option1,option2,option3,option4,correct_answer,difficulty)
+                            VALUES(%s,%s,%s,%s,%s,%s,%s,%s)""",
+                         (new_id, q["question"], q["option1"], q["option2"],
+                          q["option3"], q["option4"], q["correct_answer"], q["difficulty"]))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        conn.close()
+        flash("Failed to copy exam. Please try again.", "danger")
+        return redirect(f"/classrooms/{cid}")
     conn.close()
     flash("Exam copied to classroom as a new Draft. Submissions not copied.", "success")
     return redirect(f"/classrooms/{cid}")
@@ -2751,7 +2951,7 @@ def admin_edit_classroom(cid):
     flash("Admins cannot edit classrooms. Please ask a faculty member.", "danger")
     return redirect("/admin/classrooms")
 
-@app.route("/admin/classrooms/<int:cid>/delete")
+@app.route("/admin/classrooms/<int:cid>/delete", methods=["POST"])
 def admin_delete_classroom(cid):
     flash("Admins cannot delete classrooms. Please ask a faculty member.", "danger")
     return redirect("/admin/classrooms")
@@ -2799,7 +2999,7 @@ def admin_exams():
     
     return render_template("admin/admin_exams.html", exams=exams, status_f=status_f, sel_faculty=sel_faculty, faculty_list=faculty_list)
 
-@app.route("/admin/exams/<int:eid>/delete")
+@app.route("/admin/exams/<int:eid>/delete", methods=["POST"])
 def admin_delete_exam(eid):
     flash("Admins cannot delete exams. Please ask a faculty member.", "danger")
     return redirect("/admin/exams")
@@ -3150,9 +3350,10 @@ def admin_change_password():
             flash("New passwords do not match.", "danger")
             return redirect("/admin/change_password")
         
-        if len(new_password) < 6:
+        pw_error = validate_new_password(new_password)
+        if pw_error:
             conn.close()
-            flash("Password must be at least 6 characters long.", "danger")
+            flash(pw_error, "danger")
             return redirect("/admin/change_password")
         
         conn.execute("UPDATE users SET password=%s WHERE id=%s", (generate_password_hash(new_password), session["user_id"]))
@@ -3347,9 +3548,10 @@ def student_change_password():
             flash("New passwords do not match.", "danger")
             return redirect("/student/change_password")
         
-        if len(new_password) < 6:
+        pw_error = validate_new_password(new_password)
+        if pw_error:
             conn.close()
-            flash("Password must be at least 6 characters long.", "danger")
+            flash(pw_error, "danger")
             return redirect("/student/change_password")
         
         conn.execute("UPDATE users SET password=%s WHERE id=%s", (generate_password_hash(new_password), session["user_id"]))
@@ -3581,10 +3783,12 @@ def faculty():
     
     # Recent result publications (exams published in last 7 days)
     try:
-        recent_publications = conn.execute("""
+        _seven_days_ago = ("CURRENT_DATE - INTERVAL '7 days'" if conn.is_postgres
+                           else "datetime('now', '-7 days')")
+        recent_publications = conn.execute(f"""
             SELECT COUNT(*) as count FROM exams
             WHERE faculty_id=%s AND published=1 
-            AND created_at >= CURRENT_DATE - INTERVAL '7 days'
+            AND created_at >= {_seven_days_ago}
         """, (session["user_id"],)).fetchone()
         recent_publications_count = recent_publications["count"] if recent_publications else 0
     except Exception as e:
@@ -4337,7 +4541,7 @@ def preview_exam(exam_id):
     conn.close()
     return render_template("faculty/preview_exam.html", exam=exam, questions=questions, exam_results=exam_results)
 
-@app.route("/copy_exam/<exam_id>")
+@app.route("/copy_exam/<exam_id>", methods=["POST"])
 def copy_exam(exam_id):
     g = require_role("faculty"); 
     if g: return g
@@ -4346,12 +4550,17 @@ def copy_exam(exam_id):
     if not orig:
         conn.close()
         flash("Exam not found.", "danger"); return redirect("/faculty")
-    conn.execute("INSERT INTO exams(title,faculty_id,duration,exam_date,subject,classroom_id) VALUES(%s,%s,%s,%s,%s,%s)", (f"Copy of {orig['title']}",session["user_id"],orig["duration"],orig["exam_date"],orig["subject"],orig["classroom_id"]))
-    conn.commit()
-    new_id = conn.last_insert_id()
-    for q in conn.execute("SELECT * FROM questions WHERE exam_id=%s", (exam_id,)).fetchall():
-        conn.execute("INSERT INTO questions(exam_id,question,option1,option2,option3,option4,correct_answer,difficulty) VALUES(%s,%s,%s,%s,%s,%s,%s,%s)", (new_id,q["question"],q["option1"],q["option2"],q["option3"],q["option4"],q["correct_answer"],q["difficulty"]))
-    conn.commit()
+    try:
+        conn.execute("INSERT INTO exams(title,faculty_id,duration,exam_date,subject,classroom_id) VALUES(%s,%s,%s,%s,%s,%s)", (f"Copy of {orig['title']}",session["user_id"],orig["duration"],orig["exam_date"],orig["subject"],orig["classroom_id"]))
+        new_id = conn.last_insert_id()
+        for q in conn.execute("SELECT * FROM questions WHERE exam_id=%s", (exam_id,)).fetchall():
+            conn.execute("INSERT INTO questions(exam_id,question,option1,option2,option3,option4,correct_answer,difficulty) VALUES(%s,%s,%s,%s,%s,%s,%s,%s)", (new_id,q["question"],q["option1"],q["option2"],q["option3"],q["option4"],q["correct_answer"],q["difficulty"]))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        conn.close()
+        flash("Failed to copy exam. Please try again.", "danger")
+        return redirect("/faculty")
     conn.close()
     flash("Exam copied.", "success"); return redirect("/faculty")
 
@@ -4370,6 +4579,11 @@ def create_exam():
         method=request.form["method"]
         
         classroom_id = request.form.get("classroom_id","").strip()
+        if classroom_id:
+            _cr = conn.execute("SELECT id FROM classrooms WHERE id=%s AND faculty_id=%s", (classroom_id, session["user_id"])).fetchone()
+            if not _cr:
+                flash("Selected classroom not found.", "danger")
+                return redirect("/create_exam")
         if not classroom_id:
             flash("Please select a classroom for this exam.", "warning")
             classrooms = conn.execute("""
@@ -4601,7 +4815,9 @@ def select_questions(exam_id):
     if request.method == "POST":
         added = 0
         for qid in request.form.getlist("questions"):
-            q = conn.execute("SELECT * FROM question_bank WHERE id=%s", (qid,)).fetchone()
+            q = conn.execute("SELECT * FROM question_bank WHERE id=%s AND faculty_id=%s", (qid, session["user_id"])).fetchone()
+            if not q:
+                continue
             if not conn.execute("SELECT id FROM questions WHERE exam_id=%s AND question=%s", (exam_id,q["question"])).fetchone():
                 marks = q.get("marks", 1) if q.get("marks") and q.get("marks") > 0 else 1
                 conn.execute("INSERT INTO questions(exam_id,question,option1,option2,option3,option4,correct_answer,difficulty,marks) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s)", (exam_id,q["question"],q["option1"],q["option2"],q["option3"],q["option4"],q["correct_answer"],q["difficulty"] if q["difficulty"] else "medium", marks))
@@ -4618,7 +4834,7 @@ def select_questions(exam_id):
     conn.close()
     return render_template("faculty/select_questions.html", questions=questions, exam_id=exam_id)
 
-@app.route("/launch_exam/<exam_id>")
+@app.route("/launch_exam/<exam_id>", methods=["POST"])
 def launch_exam(exam_id):
     g = require_role("faculty")
     if g: return g
@@ -4646,7 +4862,7 @@ def launch_exam(exam_id):
         return redirect(f"/classrooms/{exam['classroom_id']}")
     return redirect("/faculty")
 
-@app.route("/publish_result/<exam_id>")
+@app.route("/publish_result/<exam_id>", methods=["POST"])
 def publish_result(exam_id):
     g = require_role("faculty")
     if g: return g
@@ -4665,7 +4881,7 @@ def publish_result(exam_id):
     flash("Results published successfully.", "success")
     return redirect("/faculty")
 
-@app.route("/delete_exam/<exam_id>")
+@app.route("/delete_exam/<exam_id>", methods=["POST"])
 def delete_exam(exam_id):
     g = require_role("faculty")
     if g: return g
@@ -4721,7 +4937,7 @@ def edit_questions(exam_id):
     conn.close()
     return render_template("faculty/edit_questions.html", questions=questions, exam_id=exam_id)
 
-@app.route("/delete_question/<id>/<exam_id>")
+@app.route("/delete_question/<id>/<exam_id>", methods=["POST"])
 def delete_question(id, exam_id):
     g = require_role("faculty")
     if g: return g
@@ -4735,7 +4951,7 @@ def delete_question(id, exam_id):
         conn.close()
         flash("Cannot delete questions from a launched exam.", "warning")
         return redirect(f"/view_questions/{exam_id}")
-    conn.execute("DELETE FROM questions WHERE id=%s", (id,))
+    conn.execute("DELETE FROM questions WHERE id=%s AND exam_id=%s", (id, exam_id))
     conn.commit()
     # Recalculate total_marks
     total = conn.execute("SELECT SUM(marks) as total FROM questions WHERE exam_id=%s", (exam_id,)).fetchone()['total'] or 0
@@ -4823,7 +5039,7 @@ def edit_bank_question(id):
     conn.close()
     return render_template("faculty/edit_bank_question.html", question=question)
 
-@app.route("/delete_bank_question/<id>")
+@app.route("/delete_bank_question/<id>", methods=["POST"])
 def delete_bank_question(id):
     g = require_role("faculty")
     if g: return g
@@ -5149,6 +5365,11 @@ def exam_instructions(exam_id):
     if not exam:
         conn.close()
         return redirect("/student")
+    # IDOR fix: student must be enrolled in the exam's classroom
+    member = conn.execute("SELECT id FROM classroom_members WHERE classroom_id=%s AND student_id=%s", (exam["classroom_id"], session["user_id"])).fetchone()
+    if not member:
+        conn.close()
+        return redirect("/student")
     q_count = conn.execute("SELECT COUNT(*) as count FROM questions WHERE exam_id=%s", (exam_id,)).fetchone()['count']
     questions = conn.execute("SELECT marks FROM questions WHERE exam_id=%s", (exam_id,)).fetchall()
     total_marks = sum(q["marks"] or 1 for q in questions)
@@ -5169,7 +5390,7 @@ def attempt_exam(exam_id):
     if existing_submission:
         conn.close()
         # Check if result is published
-        if existing_submission.get("result_published") == 1:
+        if existing_submission["result_published"] == 1:
             flash("You have already completed this exam.", "info")
             return redirect(f"/view_result/{exam_id}")
         else:
@@ -5178,6 +5399,11 @@ def attempt_exam(exam_id):
     
     exam = conn.execute("SELECT * FROM exams WHERE id=%s", (exam_id,)).fetchone()
     if not exam or exam["launched"]!=1:
+        conn.close()
+        return redirect("/student")
+    # IDOR fix: student must be enrolled in the exam's classroom
+    member = conn.execute("SELECT id FROM classroom_members WHERE classroom_id=%s AND student_id=%s", (exam["classroom_id"], sid)).fetchone()
+    if not member:
         conn.close()
         return redirect("/student")
     questions_raw = conn.execute("SELECT * FROM questions WHERE exam_id=%s", (exam_id,)).fetchall()
@@ -5208,17 +5434,27 @@ def attempt_exam(exam_id):
         tab_switches = 0
         try: tab_switches = max(0, int(request.form.get("tab_switches", 0)))
         except: pass
-        conn.execute("INSERT INTO submissions(student_id,exam_id,score,tab_switches,result_published,submitted_at) VALUES(%s,%s,%s,%s,0,%s)", (sid, exam_id, score, tab_switches, datetime.now().strftime('%Y-%m-%d %H:%M:%S')))
-        conn.commit()
-        sub_id = conn.execute("SELECT id FROM submissions WHERE student_id=%s AND exam_id=%s ORDER BY id DESC LIMIT 1", (sid,exam_id)).fetchone()["id"]
-        for q in questions_raw:
-            ans = request.form.get(str(q["id"]), "")
-            conn.execute("INSERT INTO submission_answers(submission_id,question_id,student_answer) VALUES(%s,%s,%s)", (sub_id, q["id"], ans))
-        conn.commit()
-        
-        # Clean up in-progress attempt after successful submission
-        conn.execute("DELETE FROM exam_attempts WHERE student_id=%s AND exam_id=%s", (sid, exam_id))
-        conn.commit()
+        try:
+            # Re-check inside the transaction to narrow the duplicate-submit window
+            dup = conn.execute("SELECT id FROM submissions WHERE student_id=%s AND exam_id=%s", (sid, exam_id)).fetchone()
+            if dup:
+                conn.rollback()
+                conn.close()
+                flash("You have already completed this exam.", "info")
+                return redirect(f"/view_result/{exam_id}")
+            conn.execute("INSERT INTO submissions(student_id,exam_id,score,tab_switches,result_published,submitted_at) VALUES(%s,%s,%s,%s,0,%s)", (sid, exam_id, score, tab_switches, datetime.now().strftime('%Y-%m-%d %H:%M:%S')))
+            sub_id = conn.last_insert_id()
+            for q in questions_raw:
+                ans = request.form.get(str(q["id"]), "")
+                conn.execute("INSERT INTO submission_answers(submission_id,question_id,student_answer) VALUES(%s,%s,%s)", (sub_id, q["id"], ans))
+            # Clean up in-progress attempt in the same transaction
+            conn.execute("DELETE FROM exam_attempts WHERE student_id=%s AND exam_id=%s", (sid, exam_id))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            conn.close()
+            flash("Submission failed. Your answers were not lost - please try again.", "danger")
+            return redirect("/student/exams")
         conn.close()
         
         if tab_switches > 0:
@@ -5261,7 +5497,17 @@ def auto_save_exam():
     
     conn = get_db()
     sid = session["user_id"]
-    
+
+    # IDOR fix: exam must exist, be launched, and student must be enrolled
+    exam = conn.execute("SELECT classroom_id, launched FROM exams WHERE id=%s", (exam_id,)).fetchone()
+    if not exam or exam["launched"] != 1:
+        conn.close()
+        return jsonify({"success": False, "error": "Invalid exam"}), 400
+    member = conn.execute("SELECT id FROM classroom_members WHERE classroom_id=%s AND student_id=%s", (exam["classroom_id"], sid)).fetchone()
+    if not member:
+        conn.close()
+        return jsonify({"success": False, "error": "Not enrolled in this classroom"}), 403
+
     # Check if exam is still valid (not submitted)
     existing_submission = conn.execute("SELECT id FROM submissions WHERE student_id=%s AND exam_id=%s", (sid, exam_id)).fetchone()
     if existing_submission:
@@ -5315,7 +5561,7 @@ def view_result(exam_id):
         student=student, exam=exam, questions=questions, result=result,
         faculty=faculty, classroom=classroom, generated_date=generated_date)
 
-@app.route("/publish_results/<exam_id>")
+@app.route("/publish_results/<exam_id>", methods=["POST"])
 def publish_results(exam_id):
     g = require_role("faculty")
     if g: return g
@@ -6017,8 +6263,9 @@ def faculty_change_password():
             flash("Passwords do not match.", "warning")
             return redirect("/faculty/change_password")
         
-        if len(new_password) < 6:
-            flash("Password must be at least 6 characters.", "warning")
+        pw_error = validate_new_password(new_password)
+        if pw_error:
+            flash(pw_error, "warning")
             return redirect("/faculty/change_password")
         
         conn.execute("UPDATE users SET password=%s WHERE id=%s", (generate_password_hash(new_password), session["user_id"]))
@@ -6031,4 +6278,4 @@ def faculty_change_password():
 
 
 if __name__ == "__main__":
-    app.run(debug=True)
+    app.run(debug=(not IS_PRODUCTION and os.environ.get("FLASK_DEBUG", "1") == "1"))

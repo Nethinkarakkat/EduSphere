@@ -15,12 +15,9 @@ supabase_url = os.getenv('SUPABASE_URL')
 supabase_key = os.getenv('SUPABASE_SERVICE_KEY') or os.getenv('SUPABASE_KEY')
 
 # Log configuration details (without exposing full key)
-logger.info(f"SUPABASE_URL = {repr(supabase_url)}")
-if supabase_key:
-    logger.info(f"SUPABASE_KEY_PREFIX = {supabase_key[:20]}")
-    logger.info(f"SUPABASE_KEY_LENGTH = {len(supabase_key)}")
-else:
-    logger.info("SUPABASE_KEY = None")
+# Log presence only - never log URLs, key prefixes, lengths or values
+logger.info(f"SUPABASE_URL configured: {bool(supabase_url)}")
+logger.info(f"SUPABASE_KEY configured: {bool(supabase_key)}")
 
 # Validate and clean configuration
 if supabase_url:
@@ -28,14 +25,14 @@ if supabase_url:
     
     # Validate URL format
     if not supabase_url.startswith('https://'):
-        logger.error(f"Invalid SUPABASE_URL: must start with https://, got: {repr(supabase_url)}")
+        logger.error("Invalid SUPABASE_URL: must start with https://")
         supabase_url = None
     
     # Check for invalid URL patterns
     invalid_patterns = ['/rest/v1', '/storage/v1', 'postgresql://']
     for pattern in invalid_patterns:
         if pattern in supabase_url:
-            logger.error(f"Invalid SUPABASE_URL: contains '{pattern}' - should be base URL only")
+            logger.error(f"Invalid SUPABASE_URL: contains a reserved path segment - should be base URL only")
             supabase_url = None
 
 if supabase_key:
@@ -43,14 +40,14 @@ if supabase_key:
     
     # Validate key format
     if not supabase_key.startswith('sb_secret_'):
-        logger.warning(f"SUPABASE_KEY does not start with 'sb_secret_' - this may be an anon key, not a service key")
+        logger.warning("SUPABASE_KEY does not have the expected service-key format - this may be an anon key")
         logger.warning(f"Service keys are required for server-side operations like Storage uploads")
 
 if supabase_url and supabase_key:
     try:
         logger.info("Initializing Supabase client...")
         supabase = create_client(supabase_url, supabase_key)
-        logger.info(f"Supabase client initialized successfully with URL: {supabase_url}")
+        logger.info("Supabase client initialized successfully")
     except Exception as e:
         logger.exception(f"Failed to initialize Supabase client: {type(e).__name__}: {e}")
         supabase = None

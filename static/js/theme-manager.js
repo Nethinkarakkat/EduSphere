@@ -124,3 +124,25 @@
   global.themeManager = TM;
 
 }(window));
+
+
+/* CSRF: attach the session token to same-origin state-changing fetch()
+   requests. Token comes from <meta name="csrf-token"> rendered by Jinja. */
+(function () {
+  var origFetch = window.fetch;
+  if (!origFetch) return;
+  window.fetch = function (input, init) {
+    init = init || {};
+    var method = (init.method || 'GET').toUpperCase();
+    if (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE') {
+      var meta = document.querySelector('meta[name="csrf-token"]');
+      var token = meta && meta.getAttribute('content');
+      if (token) {
+        var h = new Headers(init.headers || {});
+        if (!h.has('X-CSRFToken')) h.set('X-CSRFToken', token);
+        init.headers = h;
+      }
+    }
+    return origFetch.call(this, input, init);
+  };
+})();
