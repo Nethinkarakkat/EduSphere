@@ -104,3 +104,58 @@ class LoginCSRFFlowTests(unittest.TestCase):
         self.assertIn("_no_store_auth_pages", src)
         self.assertIn('"no-store"', src)
         self.assertIn('"/complete_profile"', src)
+
+
+class CSRFSslStrictTests(unittest.TestCase):
+    """Regression: HTTPS POSTs without Referer must pass CSRF validation
+    (production 'referrer header is missing' 400)."""
+
+    def _app(self):
+        from flask import Flask, session
+        from flask_wtf.csrf import CSRFProtect, generate_csrf
+        a = Flask(__name__)
+        a.secret_key = "test"
+        a.config["WTF_CSRF_SSL_STRICT"] = False   # mirrors app.py fix
+        CSRFProtect(a)
+
+        @a.route("/set", methods=["GET"])
+        def set_tok():
+            return generate_csrf()
+
+        @a.route("/post", methods=["POST"])
+        def post():
+            return "ok"
+
+        return a
+
+    def test_https_post_no_referer_valid_token(self):
+        a = self._app(); c = a.test_client()
+        with c.session_transaction() as s:
+            pass
+        # get token via GET (sets session cookie)
+        with a.test_request_context():
+            pass
+        r = c.get("/set")
+        tok = r.get_data(as_text=True)
+        # simulate HTTPS POST with NO Referer header
+        r2 = c.post("/post", data={"csrf_token": tok},
+                    environ_overrides={"wsgi.url_scheme": "https"})
+        self.assertEqual(r2.status_code, 200)
+
+    def test_missing_token_still_400(self):
+        a = self._app(); c = a.test_client()
+        c.get("/set")
+        r = c.post("/post", data={},
+                   environ_overrides={"wsgi.url_scheme": "https"})
+        self.assertEqual(r.status_code, 400)
+
+    def test_invalid_token_still_400(self):
+        a = self._app(); c = a.test_client()
+        c.get("/set")
+        r = c.post("/post", data={"csrf_token": "bogus"},
+                   environ_overrides={"wsgi.url_scheme": "https"})
+        self.assertEqual(r.status_code, 400)
+
+    def test_config_present_in_app(self):
+        src = open(os.path.join(ROOT, "app.py"), encoding="utf-8").read()
+        self.assertIn('app.config["WTF_CSRF_SSL_STRICT"] = False', src)

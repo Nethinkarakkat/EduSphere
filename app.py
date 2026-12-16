@@ -85,6 +85,10 @@ else:
 # Tokens are rendered into forms via {{ csrf_token() }} and sent by
 # fetch/AJAX calls via the X-CSRFToken header (see theme-manager.js).
 from flask_wtf.csrf import CSRFProtect
+# HTTPS POSTs must not require a Referer header - some browsers/proxies
+# strip it, which made valid logins fail with "The referrer header is
+# missing." Token generation/validation is unaffected.
+app.config["WTF_CSRF_SSL_STRICT"] = False
 csrf = CSRFProtect(app)
 
 # Rate limiting for authentication endpoints (brute-force protection).
