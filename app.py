@@ -532,6 +532,15 @@ def _current_user_row():
     return u
 
 
+@app.after_request
+def _no_store_auth_pages(resp):
+    """Auth pages embed per-session CSRF tokens; never let browsers cache
+    them or a stale token-less form can be submitted after deploys."""
+    if request.method == "GET" and request.path in ("/", "/login", "/signup", "/complete_profile"):
+        resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
 @app.before_request
 def _validate_session_user():
     """Immediate session revocation: if the user was deleted, un-approved,

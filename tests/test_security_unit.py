@@ -87,3 +87,20 @@ class SourceHygieneTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LoginCSRFFlowTests(unittest.TestCase):
+    """Regression: login form must render a usable CSRF token and the
+    auth pages must not be browser-cached (stale token-less HTML caused
+    the production 'CSRF token is missing' 400)."""
+
+    def test_login_template_has_token_field(self):
+        src = open(os.path.join(ROOT, "templates/auth/login.html"), encoding="utf-8").read()
+        self.assertIn('name="csrf_token"', src)
+        self.assertIn('name="csrf-token"', src)  # meta for fetch interceptor
+
+    def test_no_store_on_auth_pages(self):
+        src = open(os.path.join(ROOT, "app.py"), encoding="utf-8").read()
+        self.assertIn("_no_store_auth_pages", src)
+        self.assertIn('"no-store"', src)
+        self.assertIn('"/complete_profile"', src)
