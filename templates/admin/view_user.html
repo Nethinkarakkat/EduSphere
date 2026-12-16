@@ -139,10 +139,12 @@
   <!-- Actions -->
   <div class="flex gap-3">
     <a href="/admin/users" class="btn btn-outline"><i class="bi bi-arrow-left"></i> Back</a>
-    <a href="/delete_user/{{ user.id }}" class="btn btn-danger"
-       onclick="return confirm('Are you sure you want to permanently delete this user and all associated records? This action cannot be undone.')">
+    <form method="POST" action="/delete_user/{{ user.id }}" style="display:inline;" onsubmit="return confirm('Are you sure you want to permanently delete this user and all associated records? This action cannot be undone.')">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button type="submit" class="btn btn-danger">
       <i class="bi bi-trash"></i> Delete User
-    </a>
+    </button>
+      </form>
   </div>
 </div>
 {% endblock %}

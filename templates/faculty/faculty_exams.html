@@ -117,23 +117,27 @@
                 <i class="bi bi-pencil-square"></i> Edit Questions
               </a>
 
-              <a href="/launch_exam/{{ e.id }}"
-                 class="btn btn-success btn-sm" title="Launch exam"
-                 onclick="return confirm('Launch this exam? Students will be able to attempt it.')">
+              <form method="POST" action="/launch_exam/{{ e.id }}" style="display:inline;" onsubmit="return confirm('Launch this exam? Students will be able to attempt it.')">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button type="submit" class="btn btn-success btn-sm">
                 <i class="bi bi-rocket-takeoff"></i> Launch
-              </a>
+              </button>
+      </form>
               {% endif %}
 
-              <a href="/copy_exam/{{ e.id }}"
-                 class="btn btn-outline btn-sm" title="Copy exam">
+              <form method="POST" action="/copy_exam/{{ e.id }}" style="display:inline;">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button type="submit" class="btn btn-outline btn-sm">
                 <i class="bi bi-copy"></i> Copy
-              </a>
+              </button>
+      </form>
 
-              <a href="/delete_exam/{{ e.id }}"
-                 class="btn btn-danger btn-sm" title="Delete exam"
-                 onclick="return confirm('Delete this exam and all its data?')">
+              <form method="POST" action="/delete_exam/{{ e.id }}" style="display:inline;" onsubmit="return confirm('Delete this exam and all its data?')">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button type="submit" class="btn btn-danger btn-sm">
                 <i class="bi bi-trash"></i> Delete
-              </a>
+              </button>
+      </form>
             </div>
           </td>
         </tr>

@@ -177,7 +177,10 @@
       <tr>
         <td class="font-semi">{{ p.name }}</td>
         <td class="text-muted email-col">{{ p.email }}</td>
-        <td class="table-actions"><a href="/approve/{{ p.id }}" class="btn btn-success btn-sm"><i class="bi bi-check-lg"></i> Approve</a></td>
+        <td class="table-actions"><form method="POST" action="/approve/{{ p.id }}" style="display:inline;">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button type="submit" class="btn btn-success btn-sm"><i class="bi bi-check-lg"></i> Approve</button>
+      </form></td>
       </tr>
       {% endfor %}
     </tbody>

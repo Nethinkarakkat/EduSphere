@@ -10,10 +10,12 @@
     <i class="bi bi-eye"></i> Preview
   </a>
   {% if exam and exam.launched == 0 and q_count > 0 %}
-  <a href="/launch_exam/{{ exam_id }}" class="btn btn-success btn-sm"
-     onclick="return confirm('Launch this exam? Students will be able to attempt it.')">
+  <form method="POST" action="/launch_exam/{{ exam_id }}" style="display:inline;" onsubmit="return confirm('Launch this exam? Students will be able to attempt it.')">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button type="submit" class="btn btn-success btn-sm">
     <i class="bi bi-rocket-takeoff"></i> Launch
-  </a>
+  </button>
+      </form>
   {% endif %}
 {% endblock %}
 
@@ -29,6 +31,7 @@
       </div>
       <div class="card-body">
         <form method="POST" id="addForm">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
           <div class="form-group">
             <label class="form-label">Question <span style="color:var(--danger)">*</span></label>
             <input type="text" name="question" id="qInput" class="form-control"
@@ -117,11 +120,12 @@
                 </span>
               </td>
               <td>
-                <a href="/delete_question/{{ q.id }}/{{ exam_id }}"
-                   class="btn btn-danger btn-sm"
-                   onclick="return confirm('Delete this question?')">
+                <form method="POST" action="/delete_question/{{ q.id }}/{{ exam_id }}" style="display:inline;" onsubmit="return confirm('Delete this question?')">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button type="submit" class="btn btn-danger btn-sm">
                   <i class="bi bi-trash"></i>
-                </a>
+                </button>
+      </form>
               </td>
             </tr>
             {% endfor %}

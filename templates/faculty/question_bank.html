@@ -49,8 +49,10 @@
         <td><span class="badge {% if q.difficulty=='easy' %}bdg-success{% elif q.difficulty=='hard' %}bdg-danger{% else %}bdg-warning{% endif %}">{{ q.difficulty or 'medium' }}</span></td>
         <td class="flex gap-2">
           <a href="/edit_bank_question/{{ q.id }}" class="btn btn-outline btn-sm"><i class="bi bi-pencil"></i></a>
-          <a href="/delete_bank_question/{{ q.id }}" class="btn btn-danger btn-sm"
-             onclick="return confirm('Delete?')"><i class="bi bi-trash"></i></a>
+          <form method="POST" action="/delete_bank_question/{{ q.id }}" style="display:inline;" onsubmit="return confirm('Delete?')">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button type="submit" class="btn btn-danger btn-sm"><i class="bi bi-trash"></i></button>
+      </form>
         </td>
       </tr>
       {% endfor %}

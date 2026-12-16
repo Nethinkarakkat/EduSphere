@@ -97,6 +97,7 @@
     </div>
     <div class="card-body">
       <form method="POST" id="examForm">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
 
         <!-- Classroom selector -->
         <div class="form-group">

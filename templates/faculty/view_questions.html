@@ -3,10 +3,12 @@
 {% block page_title %}Exam Questions{% endblock %}
 {% block topbar_actions %}
   {% if exam and exam.published == 0 and exam.launched == 1 %}
-  <a href="/publish_results/{{ exam_id }}" class="btn btn-success btn-sm"
-     onclick="return confirm('Publish results for this exam? Students will be able to view their scores.')">
+  <form method="POST" action="/publish_results/{{ exam_id }}" style="display:inline;" onsubmit="return confirm('Publish results for this exam? Students will be able to view their scores.')">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button type="submit" class="btn btn-success btn-sm">
     <i class="bi bi-check-circle"></i> Publish Results
-  </a>
+  </button>
+      </form>
   {% endif %}
   <a href="{{ request.referrer or ('/admin' if session.get('role') == 'admin' else '/faculty') }}" class="btn btn-outline btn-sm"><i class="bi bi-arrow-left"></i> Back</a>
 {% endblock %}
@@ -40,10 +42,12 @@
           </td>
           <td><span class="correct-answer" style="white-space:pre-wrap;"><span class="correct-answer-label">Answer:</span><span class="correct-answer-text">{{ q.correct_answer }}</span></span></td>
           <td>
-            <a href="/delete_question/{{ q.id }}/{{ q.exam_id }}" class="btn btn-danger btn-sm"
-               onclick="return confirm('Delete this question?')">
+            <form method="POST" action="/delete_question/{{ q.id }}/{{ q.exam_id }}" style="display:inline;" onsubmit="return confirm('Delete this question?')">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button type="submit" class="btn btn-danger btn-sm">
               <i class="bi bi-trash"></i>
-            </a>
+            </button>
+      </form>
           </td>
         </tr>
         {% endfor %}

@@ -97,10 +97,12 @@
             <td><code style="background:var(--hover);padding:2px 6px;border-radius:4px;font-size:12px;">{{ c.code }}</code></td>
             <td style="color:var(--muted);font-size:13px;">{{ c.archived_at|format_datetime('%Y-%m-%d') if c.archived_at else '—' }}</td>
             <td style="display:flex;gap:8px;align-items:center;">
-              <a href="/faculty/archive/restore_classroom/{{ c.id }}" class="btn-restore"
-                 onclick="return confirm('Restore classroom and all its exams?')">
+              <form method="POST" action="/faculty/archive/restore_classroom/{{ c.id }}" style="display:inline;" onsubmit="return confirm('Restore classroom and all its exams?')">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button type="submit" class="btn-restore">
                 <i class="bi bi-arrow-counterclockwise"></i> Restore
-              </a>
+              </button>
+      </form>
               <button type="button" class="btn-del-perm"
                  onclick="openDeleteModal('/faculty/archive/delete_classroom/{{ c.id }}')">
                 <i class="bi bi-trash3"></i> Delete
@@ -152,10 +154,12 @@
             <td style="color:var(--muted);font-size:13px;">{{ e.exam_date or '—' }}</td>
             <td style="color:var(--muted);font-size:13px;">{{ e.archived_at|format_datetime('%Y-%m-%d') if e.archived_at else '—' }}</td>
             <td style="display:flex;gap:8px;align-items:center;">
-              <a href="/faculty/archive/restore_exam/{{ e.id }}" class="btn-restore"
-                 onclick="return confirm('Restore exam?')">
+              <form method="POST" action="/faculty/archive/restore_exam/{{ e.id }}" style="display:inline;" onsubmit="return confirm('Restore exam?')">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button type="submit" class="btn-restore">
                 <i class="bi bi-arrow-counterclockwise"></i> Restore
-              </a>
+              </button>
+      </form>
               <button type="button" class="btn-del-perm"
                  onclick="openDeleteModal('/faculty/archive/delete_exam/{{ e.id }}')">
                 <i class="bi bi-trash3"></i> Delete

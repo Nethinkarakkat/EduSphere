@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="csrf-token" content="{{ csrf_token() }}">
   <!-- Declares that EduSphere explicitly supports both color schemes, so
        browsers don't assume the page is unstyled for dark mode. This is
        a baseline/passive hint only - it does NOT decide which scheme is
@@ -290,7 +291,21 @@ function closeDeleteModal() {
 
 document.getElementById('confirmDeleteBtn').addEventListener('click', function() {
   if (deleteUrl) {
-    window.location.href = deleteUrl;
+    // Submit as POST with CSRF token (state-changing routes require POST)
+    var form = document.createElement('form');
+    form.method = 'POST';
+    form.action = deleteUrl;
+    var meta = document.querySelector('meta[name="csrf-token"]');
+    var token = meta && meta.getAttribute('content');
+    if (token) {
+      var input = document.createElement('input');
+      input.type = 'hidden';
+      input.name = 'csrf_token';
+      input.value = token;
+      form.appendChild(input);
+    }
+    document.body.appendChild(form);
+    form.submit();
   }
 });
 

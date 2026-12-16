@@ -14,6 +14,7 @@
     </div>
     <div class="card-body">
       <form method="POST">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <div class="form-group">
           <label class="form-label">Classroom Name</label>
           <input type="text" name="name" class="form-control" value="{{ room.name }}" required>

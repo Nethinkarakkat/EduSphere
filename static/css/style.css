@@ -208,10 +208,12 @@ body {
   border-bottom: 1px solid rgba(255,255,255,.08);
   display: flex;
   align-items: center;
+  justify-content: center;
 }
 .sb-brand-row {
   display: flex;
   align-items: center;
+  justify-content: center;
   gap: 12px;
 }
 .sb-logo {

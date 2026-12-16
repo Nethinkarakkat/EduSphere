@@ -117,6 +117,7 @@
     <div class="card-head"><h5>Personal Information</h5></div>
     <div class="card-body">
       <form method="POST">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <div class="form-row">
           <div class="form-group">
             <label class="form-label">Full Name *</label>
@@ -203,6 +204,7 @@
         </button>
         {% if user and 'profile_picture' in user and user['profile_picture'] %}
         <form method="POST" action="/faculty/profile/remove_picture" style="display:inline;">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
           <button type="submit" class="btn btn-danger btn-sm" onclick="return confirm('Are you sure you want to delete your profile picture?')">
             <i class="bi bi-trash"></i> Remove Photo
           </button>

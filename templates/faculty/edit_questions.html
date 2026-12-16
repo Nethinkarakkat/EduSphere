@@ -28,8 +28,10 @@
             </span>
           </td>
           <td>
-            <a href="/delete_question/{{ q.id }}/{{ exam_id }}" class="btn btn-danger btn-sm"
-               onclick="return confirm('Delete?')"><i class="bi bi-trash"></i></a>
+            <form method="POST" action="/delete_question/{{ q.id }}/{{ exam_id }}" style="display:inline;" onsubmit="return confirm('Delete?')">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button type="submit" class="btn btn-danger btn-sm"><i class="bi bi-trash"></i></button>
+      </form>
           </td>
         </tr>
         {% endfor %}

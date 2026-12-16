@@ -5,8 +5,10 @@
 {% block topbar_actions %}
   <a href="{{ request.referrer or ('/admin' if session.get('role') == 'admin' else '/faculty') }}" class="btn btn-outline btn-sm"><i class="bi bi-arrow-left"></i> Back</a>
   {% if exam.launched == 0 %}
-  <a href="/launch_exam/{{ exam.id }}" class="btn btn-success btn-sm"
-     onclick="return confirm('Launch this exam?')"><i class="bi bi-rocket-takeoff"></i> Launch Now</a>
+  <form method="POST" action="/launch_exam/{{ exam.id }}" style="display:inline;" onsubmit="return confirm('Launch this exam?')">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button type="submit" class="btn btn-success btn-sm"><i class="bi bi-rocket-takeoff"></i> Launch Now</button>
+      </form>
   {% endif %}
 {% endblock %}
 
